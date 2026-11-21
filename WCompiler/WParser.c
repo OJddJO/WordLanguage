@@ -74,7 +74,16 @@ static Wstatus consumePostfixCall(WParser *parser, ASTNode *node) {
             goto ret;
         }
 
-        // TODO
+        ASTNode new = {0};
+        if (IS_ERR(status = consumeExpression(parser, &new))) {
+            ASTDestroy(&new, false);
+            THROW_ERR(ERR_GENERIC, ret, "failed to parse expression\n");
+        }
+
+        if (!arrayAdd(&ret.as.call.args, &new)) {
+            ASTDestroy(&new, false);
+            THROW_ERR(ERR_INTERNAL, ret, "failed to add expression to call args\n");
+        }
     }
 
 ret:
@@ -538,17 +547,102 @@ ret:
 
 static Wstatus consumeExpression(WParser *parser, ASTNode *out) {
     PRINT_DEBUG("starting consumeExpression\n");
+
+    const WToken *tok = lexerPeekToken(&parser->lexer);
+    if (!tok) return ERR_GENERIC;
+
     Wstatus status = 1;
-    Queue tokQ;
+
+    Queue tokQ = {0};
     queueInit(&tokQ, sizeof(ASTNode));
+    bool wrapped = false;
+    bool closed = false;
+
+    if (tok->type == WTOK_PUNCTUATOR && tok->as.punc == WTOKPUNC_EXPROPEN) {
+        wrapped = true;
+        if (!lexerForward(&parser->lexer)) {
+            THROW_ERR(ERR_INTERNAL, ret, "lexer error: failed to move past expression opener\n");
+        }
+    }
 
     while (lexerHasToken(&parser->lexer)) {
         const WToken *token = lexerPeekToken(&parser->lexer);
         if (!token) {
-            THROW_ERR(ERR_INTERNAL, ret, "lexer error: failed to move forward\n");
+            THROW_ERR(ERR_INTERNAL, ret, "lexer error: no token\n");
         }
 
+        if (wrapped && token->type == WTOK_PUNCTUATOR && token->as.punc == WTOKPUNC_EXPRCLOSE) {
+            if (!lexerForward(&parser->lexer)) {
+                THROW_ERR(ERR_INTERNAL, ret, "lexer error: failed to move past expression closer\n");
+            }
+            closed = true;
+            break;
+        }
 
+        if (!wrapped && tokIsStatementEnd(token)) {
+            break;
+        }
+
+        ASTNode *buf = queueBump(&tokQ);
+        if (!buf) {
+            THROW_ERR(ERR_INTERNAL, ret, "failed to bump expression queue\n");
+        }
+
+        switch (token->type) {
+            case WTOK_IDENTIFIER:
+                if (IS_ERR(consumeIdentifier(parser, buf, true))) {
+                    THROW_ERR(ERR_GENERIC, ret, "failed to parse identifier in expression\n");
+                }
+                break;
+
+            case WTOK_LITERAL:
+                if (IS_ERR(consumeLiteral(parser, buf))) {
+                    THROW_ERR(ERR_GENERIC, ret, "failed to parse literal in expression\n");
+                }
+                break;
+
+            case WTOK_OPERATOR:
+                if (opIsUnary(token->as.op)) {
+                    if (!ASTNodeInit(ASTNODE_UNARY_OP, buf)) {
+                        THROW_ERR(ERR_INTERNAL, ret, "failed to init unary op node\n");
+                    }
+                    buf->as.unaryOp.op = token->as.op;
+                } else {
+                    if (!ASTNodeInit(ASTNODE_BINARY_OP, buf)) {
+                        THROW_ERR(ERR_INTERNAL, ret, "failed to init binary op node\n");
+                    }
+                    buf->as.binaryOp.op = token->as.op;
+                }
+                if (!lexerForward(&parser->lexer)) {
+                    THROW_ERR(ERR_INTERNAL, ret, "lexer failed to forward operator\n");
+                }
+                break;
+
+            case WTOK_PUNCTUATOR:
+                // nested (...) as grouped operand
+                if (token->as.punc == WTOKPUNC_EXPROPEN) {
+                    if (IS_ERR(consumeExpression(parser, buf))) {
+                        THROW_ERR(ERR_GENERIC, ret, "failed to parse nested expression\n");
+                    }
+                    break;
+                }
+                THROW_ERR(ERR_GENERIC, ret, "unexpected punctuator in expression\n");
+
+            default:
+                THROW_ERR(ERR_GENERIC, ret, "invalid token in expression\n");
+        }
+    }
+
+    if (wrapped && !closed) {
+        THROW_ERR(ERR_GENERIC, ret, "expression was not closed\n");
+    }
+
+    if (!queuePeek(&tokQ)) {
+        THROW_ERR(ERR_GENERIC, ret, "empty expression\n");
+    }
+
+    if (IS_ERR(status = shuntingYard(&tokQ, out))) {
+        THROW_ERR(status, ret, "expression reduction failed\n");
     }
 
 ret:
@@ -671,11 +765,11 @@ static Wstatus consumeArgsDecl(WParser *parser, ASTNode *out) {
     Wstatus status = 1;
 
     if (tok->type != WTOK_PUNCTUATOR || tok->as.punc != WTOKPUNC_OPEN) {
-        THROW_ERR(ERR_GENERIC, ret, "expected '(' for arg declaration list\n");
+        THROW_ERR(ERR_GENERIC, ret, "expected '{' for arg declaration list\n");
     }
 
     if (!lexerForward(&parser->lexer)) {
-        THROW_ERR(ERR_INTERNAL, ret, "lexer failed to forward past '('\n");
+        THROW_ERR(ERR_INTERNAL, ret, "lexer failed to forward past '{'\n");
     }
 
     if (!ASTNodeInit(ASTNODE_ARGS_DECL, out)) {
@@ -689,7 +783,7 @@ static Wstatus consumeArgsDecl(WParser *parser, ASTNode *out) {
 
         if (tok->type == WTOK_PUNCTUATOR && tok->as.punc == WTOKPUNC_CLOSE) {
             if (!lexerForward(&parser->lexer)) {
-                THROW_ERR(ERR_INTERNAL, ret, "lexer failed to forward past ')'\n");
+                THROW_ERR(ERR_INTERNAL, ret, "lexer failed to forward past '}'\n");
             }
             return 1;
         }
@@ -731,7 +825,7 @@ static Wstatus consumeArgsDecl(WParser *parser, ASTNode *out) {
             return 1;
         }
 
-        THROW_ERR(ERR_GENERIC, ret, "expected ',' or ')'\n");
+        THROW_ERR(ERR_GENERIC, ret, "expected ',' or '}'\n");
     }
 
     THROW_ERR(ERR_GENERIC, ret, "arg declaration list was not closed\n");
