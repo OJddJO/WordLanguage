@@ -10,13 +10,8 @@
 
 typedef struct _WParser {
     WLexer      lexer;
-    Array       program;    // Array of ASTs
+    ASTNode     program;
 } WParser;
 
-bool parserInit(const char *src, WParser *parser);
-void parserDestroy(WParser *parser);
-Wstatus parserBuildAST(WParser *parser);
-void ASTPrint(ASTNode *ast);
-void parserPrintProgram(WParser *parser);
 
 #endif
